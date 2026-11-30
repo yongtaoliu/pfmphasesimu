@@ -2,5 +2,5 @@
 from .materials import Material, pbtio3
 from .film import FilmModel
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __all__ = ["Material", "pbtio3", "FilmModel"]

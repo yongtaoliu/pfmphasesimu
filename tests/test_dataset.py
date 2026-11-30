@@ -39,3 +39,33 @@ def test_dataset_contents_and_resume(tmp_path):
     assert d2["done"].all() and (d2["loops_off"][0, 0] == 123.0).all()
     assert np.allclose(d2["loops_off"][1:], d["loops_off"][1:])
     assert ds.plot_dataset(path).endswith(".png")
+
+
+def test_loops_from_images(tmp_path):
+    from pfmphase.synthetic import make
+    amp, pha, _ = make(n=48, a_width=0, domain_size=0.15)
+    amp, pha = amp[:36], pha[:36]                      # a rectangular scan: 36 x 48 pixels
+    path = str(tmp_path / "m.npz")
+    kw = dict(scan_size_nm=750.0, grid=4, nz=2, window=8, n_quarter=2, n_on=4, n_off=4,
+              batch_size=7, verbose=False)
+    ds.loops_from_images(path, amp, pha, **kw)
+    with np.load(path) as f:
+        d = {k: f[k] for k in f.files}
+    assert d["loops_off"].shape == (3, 4, 10) and d["done"].all()       # 3 rows for the 3:4 image
+    assert d["P3_map"].shape == (36, 48) and d["P3"].shape == (3, 4)
+    assert np.allclose(d["points_px"][0, 0], (5.5, 5.5)) and np.allclose(d["points_px"][2, 3], (41.5, 29.5))
+    assert np.isfinite(d["loops_off"]).all() and "labels_true" not in d
+    meta = json.loads(str(d["meta"]))
+    assert meta["settings"]["image_shape"] == [36, 48] and abs(meta["dx_nm"] - 750 / 48) < 1e-9
+    # sampled maps agree with the full maps in sign
+    assert (np.sign(d["P3"]) == np.sign(d["P3_map"][np.round(d["points_px"][..., 1]).astype(int),
+                                                   np.round(d["points_px"][..., 0]).astype(int)])).mean() > 0.8
+    # same images and settings: nothing is recomputed; different images: start again
+    before = d["loops_off"].copy()
+    ds.loops_from_images(path, amp, pha, **kw)
+    with np.load(path) as f:
+        assert np.array_equal(f["loops_off"], before)
+    ds.loops_from_images(path, amp * 1.5, pha, **{**kw, "grid": 2})
+    with np.load(path) as f:
+        assert f["loops_off"].shape[1] == 2
+    assert ds.plot_dataset(path).endswith(".png")

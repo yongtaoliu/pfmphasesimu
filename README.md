@@ -23,7 +23,7 @@ against the papers before publishing results.
 ```
 pip install -e .            # numpy, scipy, matplotlib
 pip install -e ".[test]"    # plus pytest
-pytest                      # 25 tests, about 30 seconds
+pytest                      # 26 tests, about 30 seconds
 ```
 
 ## Quick start
@@ -46,6 +46,9 @@ outputs, so they can be read without running them.
 |---|---|
 | `pfmphase_tutorial.ipynb` | the whole package step by step: conversion, the film model, loops, model parameters, fitting with the optimization process, datasets, the bulk loop (about 6 minutes) |
 | `pfmphase_center_loop.ipynb` | a ready-to-use workflow: amplitude and phase images, or a P3 image, in; the loop at the centre of the image out; optionally a Bayesian-optimization fit to a measured loop there (about 4 minutes) |
+
+| `pfmphase_map_loops.ipynb` | amplitude and phase maps in; loops on a regular grid of tip positions over the scan out, with maps of coercive bias, imprint and width, and CSV tables (about 4 minutes) |
+| `pfmphase_datasets.ipynb` | how the three datasets in `examples/datasets/` were generated: the settings, the pipeline step by step, a check of recomputed loops against the stored ones, and how to read and extend them (about a minute with the files present) |
 
 Scripts: `examples/synthetic_demo.py` (conversion and loops) and
 `examples/fit_demo.py` (fitting).
@@ -251,6 +254,12 @@ per side (N), and one loop is simulated at the centre of every
   about 30 minutes on one CPU core. It grows in proportion to the number of
   loops, the window volume and the number of time steps; this is the job the
   GPU backend is meant for.
+
+**Your own images.** `dataset.loops_from_images(path, amplitude, phase,
+scan_size_nm=..., grid=8, ...)` does the same for a real scan: it converts
+the images and simulates one loop at every point of a loop grid spread over
+them. The file has the same layout (without the "true" arrays), it resumes in
+the same way, and `plot_dataset` works on it.
 
 Two things decide whether a dataset is informative:
 
