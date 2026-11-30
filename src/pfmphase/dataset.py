@@ -160,7 +160,6 @@ def generate_dataset(path, seed=0, grid=16, upsample=4, scan_size_nm=1000.0,
 def plot_dataset(npz_path, png_path=None):
     """Overview figure of a dataset. Returns the path of the figure."""
     import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     with np.load(npz_path, allow_pickle=False) as f:

@@ -147,7 +147,6 @@ def run_bulk_loop(n=128, dx=0.2, e_max=0.5, n_relax=2500, n_field=50, n_hold=100
 
 def _plots(res, prefix, n, dx, mat):
     import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     nf = res["n_field"]
     np.savetxt(prefix + "_hysteresis.csv",

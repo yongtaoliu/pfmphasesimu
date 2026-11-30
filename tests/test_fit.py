@@ -80,4 +80,7 @@ def test_objective_is_zero_at_the_truth_and_fit_runs(tmp_path):
     assert res.best_loss == min(h["loss"] for h in res.history)
     assert res.validation_loss is not None
     fit.plot_fit(str(tmp_path / "fit.png"), res, obj, [2])
+    assert res.n_init == 5
+    fig = fit.plot_optimization(str(tmp_path / "process.png"), res, truth=true)
+    assert len(fig.axes) >= 3 and (tmp_path / "process.png").exists()
     fit.save_fit(str(tmp_path / "fit.json"), res, obj)

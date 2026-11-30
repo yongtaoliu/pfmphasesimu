@@ -245,6 +245,7 @@ class FitResult:
     validation_loss: float = None
     best: dict = field(default_factory=dict)          # evaluate() at the best point
     validation: dict = field(default_factory=dict)    # evaluate() on held-out loops
+    n_init: int = 0                  # evaluations that belong to the initial design
 
 
 def fit_parameters(objective, search_space=None, n_init=12, n_iter=40, seed=0,
@@ -293,7 +294,7 @@ def fit_parameters(objective, search_space=None, n_init=12, n_iter=40, seed=0,
                 X0=X0 or None, y0=y0 or None)
     i = int(np.argmin([h["loss"] for h in history]))
     res = FitResult(best_params=history[i]["params"], best_loss=history[i]["loss"],
-                    history=history, space=sp)
+                    history=history, space=sp, n_init=min(int(n_init), len(history)))
     res.best = objective.evaluate(res.best_params)
     if validation_idx is not None and len(validation_idx):
         v = objective.evaluate(res.best_params, validation_idx)
@@ -332,11 +333,98 @@ def save_fit(path, result: FitResult, objective=None):
         json.dump(out, fh, indent=1)
 
 
+def plot_optimization(path, result: FitResult, truth=None, pair=None):
+    """Figure of the optimization process.
+
+    Left:   loss of every evaluation in order (initial design, then the
+            points chosen by the optimizer) and the best loss so far.
+    Middle: where the optimizer sampled, for two of the parameters, drawn over
+            the final surrogate model (the Gaussian-process estimate of the
+            loss, with the other parameters at their best values). Numbers
+            give the order of the evaluations.
+    Right:  loss against each parameter.
+
+    truth : optional dict of known parameter values (twin experiments), drawn
+            as a star.
+    pair  : names of the two parameters for the middle panel (default: the
+            first two of the search space).
+    path  : file to save to, or None. Returns the matplotlib figure.
+    """
+    import matplotlib.pyplot as plt
+    from .bo import GaussianProcess
+
+    sp = result.space
+    names = [p.name for p in sp]
+    hist = result.history
+    loss = np.array([h["loss"] for h in hist])
+    n0 = result.n_init
+    order = np.arange(1, len(loss) + 1)
+    U = np.array([[p.to_unit(h["params"][p.name]) for p in sp] for h in hist])
+    best = int(np.argmin(loss))
+    two = len(sp) >= 2
+    fig, ax = plt.subplots(1, 3 if two else 2, figsize=(17 if two else 11, 4.6))
+
+    a = ax[0]
+    a.plot(order[:n0], loss[:n0], "s", color="0.55", ms=6, label="initial design")
+    a.plot(order[n0:], loss[n0:], "o", color="C0", ms=6, label="chosen by the optimizer")
+    a.plot(order, np.minimum.accumulate(loss), "-", color="C3", label="best so far")
+    if n0 < len(loss):
+        a.axvline(n0 + 0.5, color="0.7", ls=":")
+    a.set_xlabel("evaluation"); a.set_ylabel("loss"); a.set_title("progress of the optimization")
+    a.legend(fontsize=8)
+
+    if two:
+        pair = pair or names[:2]
+        i, j = names.index(pair[0]), names.index(pair[1])
+        a = ax[1]
+        if len(loss) >= 4:
+            gp = GaussianProcess().fit(U, loss)
+            g = np.linspace(0, 1, 60)
+            G1, G2 = np.meshgrid(g, g, indexing="xy")
+            Xg = np.tile(U[best], (G1.size, 1))
+            Xg[:, i], Xg[:, j] = G1.ravel(), G2.ravel()
+            mu = gp.predict(Xg)[0].reshape(G1.shape)
+            vx = np.array([sp[i].from_unit(v) for v in g], float)
+            vy = np.array([sp[j].from_unit(v) for v in g], float)
+            cs = a.contourf(vx, vy, mu, levels=14, cmap="viridis_r", alpha=0.85)
+            fig.colorbar(cs, ax=a, shrink=0.85, label="surrogate estimate of the loss")
+        px = [h["params"][names[i]] for h in hist]
+        py = [h["params"][names[j]] for h in hist]
+        a.plot(px[:n0], py[:n0], "s", color="w", mec="k", ms=7, label="initial design")
+        a.plot(px[n0:], py[n0:], "o", color="C0", mec="k", ms=7, label="chosen by the optimizer")
+        for k, (x_, y_) in enumerate(zip(px, py)):
+            a.annotate(str(k + 1), (x_, y_), textcoords="offset points", xytext=(5, 4), fontsize=7)
+        a.plot(px[best], py[best], "*", color="C3", mec="k", ms=17, label="best")
+        if truth and names[i] in truth and names[j] in truth:
+            a.plot(truth[names[i]], truth[names[j]], "P", color="gold", mec="k", ms=11,
+                   label="true value")
+        if sp[i].log:
+            a.set_xscale("log")
+        if sp[j].log:
+            a.set_yscale("log")
+        a.set_xlabel(names[i]); a.set_ylabel(names[j])
+        a.set_title("sampled points and the final surrogate")
+        a.legend(fontsize=7, loc="best")
+
+    a = ax[-1]
+    for k, p in enumerate(sp):
+        v = np.array([h["params"][p.name] for h in hist], float)
+        a.plot(U[:, k], loss, "o", ms=5, color=f"C{k + 1}", alpha=0.8,
+               label=f"{p.name}  [{p.low:g}, {p.high:g}]{' log' if p.log else ''}")
+        a.plot(U[best, k], loss[best], "*", ms=14, color=f"C{k + 1}", mec="k")
+    a.set_xlabel("position within the search range (0 = low, 1 = high)")
+    a.set_ylabel("loss"); a.set_title("loss against each parameter (star: best)")
+    a.legend(fontsize=8)
+    fig.tight_layout()
+    if path:
+        fig.savefig(path, dpi=130)
+    return fig
+
+
 def plot_fit(path, result: FitResult, objective: LoopObjective, validation_idx=None,
              max_loops=8):
     """Figure: convergence, and measured against simulated loops."""
     import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     meas = objective.measured

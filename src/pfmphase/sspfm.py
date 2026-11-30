@@ -406,7 +406,6 @@ def plot_result(path, res: SSPFMResult, domains=None, max_loops=12):
     map, with the tip positions marked on all three.
     """
     import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     pts = np.array(res.info.get("points_px", res.centers_px))

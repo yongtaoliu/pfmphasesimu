@@ -58,7 +58,9 @@ Example
 """
 import argparse
 import json
+import os
 import sys
+import warnings
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -99,6 +101,59 @@ def load_pfm(path, amp_key=None, phase_key=None):
         amp[bad] = np.nanmedian(amp)
         pha[bad] = np.nanmedian(pha)
     return amp, pha, ka, kp
+
+
+def load_image(path, key=None, value_range=None):
+    """Load one 2-D map from a file.
+
+    Numeric files are returned as they are:
+        .npy            a 2-D array
+        .npz            the array named `key` (or the only 2-D array in the file)
+        .txt .csv .dat  a table of numbers
+    Image files (.png, .tif, .jpg, ...) are read as grey levels from 0
+    (black) to 1 (white). `value_range=(low, high)` maps black to `low` and
+    white to `high`, for example (-180, 180) for a phase image or (-1, 1)
+    for a P3 image. The image is flipped so that it appears the same way up
+    when plotted with the origin at the bottom, as all figures here are.
+
+    Use numeric files when you have them. A colour-mapped picture cannot be
+    turned back into data reliably: it is converted to brightness, with a
+    warning.
+    """
+    path = str(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".npy":
+        a = np.load(path, allow_pickle=False)
+    elif ext == ".npz":
+        with np.load(path, allow_pickle=False) as f:
+            names = [k for k in f.files if f[k].ndim == 2]
+            if key is None and len(names) != 1:
+                raise ValueError(f"{path} holds several 2-D arrays {names}: pass key=")
+            a = f[key if key is not None else names[0]]
+    elif ext in (".txt", ".csv", ".dat"):
+        a = np.loadtxt(path, delimiter="," if ext == ".csv" else None)
+    else:
+        import matplotlib.image as mpimg
+        a = np.asarray(mpimg.imread(path))
+        if np.issubdtype(a.dtype, np.integer):
+            a = a / float(np.iinfo(a.dtype).max)
+        a = a.astype(float)
+        if a.ndim == 3:
+            rgb = a[..., :3]
+            if np.allclose(rgb[..., 0], rgb[..., 1]) and np.allclose(rgb[..., 1], rgb[..., 2]):
+                a = rgb[..., 0]
+            else:
+                warnings.warn(f"{path} is a colour image: using its brightness. A colour-mapped "
+                              f"picture does not give the original values back; use numeric "
+                              f"data if you can.")
+                a = rgb @ np.array([0.299, 0.587, 0.114])
+        a = a[::-1]
+        if value_range is not None:
+            a = value_range[0] + a * (value_range[1] - value_range[0])
+    a = np.asarray(a, dtype=float)
+    if a.ndim != 2:
+        raise ValueError(f"{path}: expected a 2-D map, got an array of shape {a.shape}")
+    return a
 
 
 def phase_to_rad(pha, unit="auto"):
@@ -349,7 +404,6 @@ def build_fields(labels, out_shape=None, smooth_sigma=1.0, a_sign="random",
 def qc_figure(path, amp, pha_rad, r, rinfo, labels_native, P1, P2, P3,
               labels_out, scan_nm, crystal_angle_deg):
     import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import ListedColormap, BoundaryNorm
     from matplotlib.patches import Patch
@@ -443,6 +497,65 @@ def convert(amp, pha, *, phase_unit="auto", up_phase_deg=180.0,
     return dict(P1=P1, P2=P2, P3=P3, labels=labels_out, labels_native=labels,
                 response=r, response_smoothed=rs, pha_rad=pha_rad, phase_unit=unit,
                 dx_nm=dx, response_info=rinfo, segment_info=sinfo, area_fractions=frac)
+
+
+def convert_p3(p3, *, normalize=True, a_threshold=0.5, pre_sigma=1.0, min_a_width=None,
+               min_domain_area=30, crystal_angle_deg=0.0, axis_tol_deg=20.0, find_a=True,
+               grid=None, smooth_sigma=1.0, a_sign="random", ps=1.0, seed=0,
+               scan_size_nm=None):
+    """Build a domain map from an out-of-plane polarization (P3) map.
+
+    Use this when you already have a signed P3 map (positive = up, negative =
+    down, about zero = no out-of-plane polarization) instead of amplitude and
+    phase images. Steps 2 to 5 of `convert` are applied to it: c+/c- domains
+    from the sign, regions near zero that are wider than a wall as a-domain
+    candidates, their axis from the stripe direction, then resampling.
+
+    normalize : scale the map so that the domains are at about +1 and -1
+                (the 95th percentile of |P3| is taken as 1).
+    Other parameters as in `convert`. Returns a dict with the same keys
+    (without the amplitude/phase diagnostics), usable with `as_domains`.
+    """
+    r = np.asarray(p3, dtype=float)
+    if r.ndim != 2:
+        raise ValueError(f"P3 map must be 2-D, got shape {r.shape}")
+    if normalize:
+        scale = np.percentile(np.abs(r), 95)
+        if scale > 0:
+            r = r / scale
+    labels, rs, sinfo = segment(r, a_threshold, pre_sigma, min_a_width, min_domain_area,
+                                crystal_angle_deg, axis_tol_deg, find_a)
+    out_shape = None
+    if grid:
+        f = grid / max(r.shape)
+        out_shape = (max(1, round(r.shape[0] * f)), max(1, round(r.shape[1] * f)))
+    P1, P2, P3, labels_out = build_fields(labels, out_shape, smooth_sigma, a_sign, ps, seed)
+    dx = None
+    if scan_size_nm:
+        dx = (scan_size_nm[0] / P3.shape[1], scan_size_nm[1] / P3.shape[0])
+    frac = {LABEL_NAMES[i]: float((labels == i).mean()) for i in range(5)}
+    return dict(P1=P1, P2=P2, P3=P3, labels=labels_out, labels_native=labels, response=r,
+                response_smoothed=rs, pha_rad=None, phase_unit=None, dx_nm=dx,
+                response_info=None, segment_info=sinfo, area_fractions=frac)
+
+
+def as_domains(result, amplitude=None):
+    """Domain map in the form the simulation functions take.
+
+    result    : the dict returned by `convert`.
+    amplitude : optional input amplitude image; if given, the input images
+                are carried along so that later figures can show them.
+    Returns a dict with P1, P2, P3 (units of Ps), labels, dx_nm and, if
+    requested, amplitude and phase_deg. This is the same content that
+    `pfmphase convert` writes to <name>_domains.npz.
+    """
+    dx = result.get("dx_nm")
+    out = dict(P1=result["P1"], P2=result["P2"], P3=result["P3"], labels=result["labels"],
+               dx_nm=None if dx is None else float(np.mean(dx)))
+    if amplitude is not None and result.get("pha_rad") is not None:
+        out["amplitude"] = np.asarray(amplitude, dtype=float)
+        out["phase_deg"] = np.rad2deg(result["pha_rad"]) % 360.0
+    return out
 
 
 def main(argv=None):

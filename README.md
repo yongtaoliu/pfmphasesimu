@@ -23,7 +23,7 @@ against the papers before publishing results.
 ```
 pip install -e .            # numpy, scipy, matplotlib
 pip install -e ".[test]"    # plus pytest
-pytest                      # 23 tests, about 30 seconds
+pytest                      # 25 tests, about 30 seconds
 ```
 
 ## Quick start
@@ -39,7 +39,15 @@ pfmphase fit synthetic_pfm_domains.npz measured_loops.npz --thickness-nm 30
 pfmphase dataset dataset_1.npz --seed 1                # PFM maps + a loop at every grid point
 ```
 
-Python: see `examples/synthetic_demo.py` (conversion and loops) and
+Python: start with the notebooks in `examples/`. Both are saved with their
+outputs, so they can be read without running them.
+
+| Notebook | Content |
+|---|---|
+| `pfmphase_tutorial.ipynb` | the whole package step by step: conversion, the film model, loops, model parameters, fitting with the optimization process, datasets, the bulk loop (about 6 minutes) |
+| `pfmphase_center_loop.ipynb` | a ready-to-use workflow: amplitude and phase images, or a P3 image, in; the loop at the centre of the image out; optionally a Bayesian-optimization fit to a measured loop there (about 4 minutes) |
+
+Scripts: `examples/synthetic_demo.py` (conversion and loops) and
 `examples/fit_demo.py` (fitting).
 
 Your own data: an `.npz` with two 2-D arrays of the same shape. Keys whose
@@ -72,6 +80,17 @@ image x axis).
 
 Vertical PFM cannot give the sign of the in-plane polarization in an
 a-domain, and misses a-domains narrower than the tip resolution.
+
+Other entry points in `pfmphase.convert`:
+
+* `load_image(path)` reads one map from `.npy`, `.npz`, `.txt`/`.csv` or an
+  image file (grey levels; `value_range` says what black and white stand
+  for). Use numeric files when you can: a colour-mapped picture cannot be
+  turned back into data reliably.
+* `convert_p3(p3)` builds the domain map from a signed P3 map instead of
+  amplitude and phase.
+* `as_domains(result)` packs either result into the dict the simulation
+  functions take.
 
 ## The film model
 
@@ -185,6 +204,9 @@ How it works:
   and scored afterwards with the scale and offset from the fit.
 * Every evaluation is written to `<out>_history.json`; rerunning the same
   command continues from it.
+* `fit.plot_optimization(path, result)` draws the optimization process: the
+  loss of each evaluation in order, the sampled points over the final
+  surrogate model, and the loss against each parameter.
 
 Things to keep in mind:
 
