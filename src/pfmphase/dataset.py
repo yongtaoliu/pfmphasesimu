@@ -29,6 +29,9 @@ One dataset is one `.npz` file (G = grid, N = grid * upsample, n = pulses):
                                         loop parameters of the closed cycle of
                                         the off-field loops
     done                        (G, G)  True where the loop has been simulated
+    eps_b, dx_reduced, screening_length_nm  (G, G)
+                                        only with `jitter`: the model parameters
+                                        used for each loop
     meta                        JSON string with every setting
 
 Each loop is simulated in a window cut from the map around the tip. The
@@ -39,27 +42,99 @@ The loops are simulated in batches and the file is rewritten after each
 batch, so an interrupted run continues where it stopped when the same command
 is repeated.
 
+By default every loop of a dataset is simulated with the same model
+parameters. With `jitter`, the background permittivity, the reduced grid
+spacing and the screening length get a small random deviation at each loop:
+the dataset keeps one nominal value of each, and every loop is simulated with
+its own slightly different values, which are stored with it.
+
 `loops_from_images` does the same for your own amplitude and phase images.
 
 All of it is model output. The images are synthetic and the loops carry the
 limitations listed in the README (bias values not quantitative, numerical
 wall pinning, a-domains held fixed, no defects).
 """
+import dataclasses
 import json
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 import numpy as np
 
 from . import sspfm
 from .convert import convert
+from .film import stable_dt
 from .materials import pbtio3
 from .synthetic import make
+
+#: model parameters that can vary from loop to loop
+JITTER_KEYS = ("eps_b", "dx_reduced", "screening_length_nm")
 
 
 def _block_mean(a, f):
     h, w = a.shape[0] // f, a.shape[1] // f
     return a[:h * f, :w * f].reshape(h, f, w, f).mean(axis=(1, 3))
+
+
+def per_loop_parameters(shape, nominal, jitter, seed=0):
+    """Model parameters of every loop: the nominal value plus Gaussian noise.
+
+    shape   : shape of the loop grid, (gy, gx).
+    nominal : dict with the nominal eps_b, dx_reduced and screening_length_nm.
+    jitter  : dict with the standard deviation of the noise for any of these,
+              in the units of the parameter (missing or 0 = no noise).
+    seed    : seed of the noise.
+
+    Deviations beyond three standard deviations are drawn again, so a value is
+    never further than that from the nominal one. The screening length cannot
+    be negative: it is reflected at zero, so around a nominal value of 0 it is
+    the absolute value of the noise. Returns a dict of three arrays of `shape`.
+    """
+    unknown = set(jitter) - set(JITTER_KEYS)
+    if unknown:
+        raise ValueError(f"jitter is available for {', '.join(JITTER_KEYS)}; "
+                         f"not for {', '.join(sorted(unknown))}")
+    rng = np.random.default_rng([int(seed), 20261130])
+    out = {}
+    for k in JITTER_KEYS:                  # all three are drawn, so the noise of one
+        z = rng.standard_normal(shape)     # does not depend on which others are set
+        bad = np.abs(z) > 3
+        while bad.any():
+            z[bad] = rng.standard_normal(int(bad.sum()))
+            bad = np.abs(z) > 3
+        sd = float(jitter.get(k, 0.0))
+        if sd < 0:
+            raise ValueError(f"jitter of {k} must not be negative")
+        v = float(nominal[k]) + sd * z
+        if k == "screening_length_nm":
+            v = np.abs(v)
+        elif float(nominal[k]) - 3 * sd <= 0:
+            raise ValueError(f"jitter of {k} is too large for its nominal value {nominal[k]}")
+        out[k] = v
+    # all loops share the time step of the nominal parameters, so that a pulse
+    # has the same length for every loop; it must stay stable at the lowest eps_b
+    kap = lambda e: pbtio3(eps_b=e).kappa + 22.0
+    lowest = float(nominal["eps_b"]) - 3 * float(jitter.get("eps_b", 0.0))
+    if kap(lowest) > 1.25 * kap(nominal["eps_b"]):
+        raise ValueError("jitter of eps_b is too large for the time step of the nominal eps_b "
+                         "(keep three standard deviations below about 20 % of eps_b)")
+    return out
+
+
+def _jitter_setup(jitter, jitter_seed, seed, shape, nominal, settings, data, sim):
+    """Put the jitter into the settings, the data and the simulation arguments."""
+    for k in ("jitter", "jitter_seed"):
+        settings.pop(k, None)              # files without jitter keep their old settings
+    if not jitter or not any(float(v) for v in jitter.values()):
+        return None
+    jitter_seed = int(seed if jitter_seed is None else jitter_seed)
+    per_loop = per_loop_parameters(shape, nominal, jitter, jitter_seed)
+    settings["jitter"] = {k: float(jitter.get(k, 0.0)) for k in JITTER_KEYS}
+    settings["jitter_seed"] = jitter_seed
+    data.update(per_loop)
+    sim["dt"] = stable_dt(sim["material"])
+    return per_loop
 
 
 def generate_dataset(path, seed=0, grid=16, upsample=4, scan_size_nm=1000.0,
@@ -68,7 +143,7 @@ def generate_dataset(path, seed=0, grid=16, upsample=4, scan_size_nm=1000.0,
                      n_quarter=4, n_on=60, n_off=60, n_relax=120, radius_nm=30.0,
                      profile="lorentz", dx_reduced=0.5, eps_b=10.0, screening_length_nm=0.0,
                      noise=0.0, a_domains="dead", backend="numpy", batch_size=64,
-                     verbose=True):
+                     verbose=True, jitter=None, jitter_seed=None, workers=1):
     """Generate one dataset and write it to `path` (.npz). Returns the path.
 
     Image:   seed, grid (loop grid points per side), upsample (map pixels per
@@ -80,10 +155,16 @@ def generate_dataset(path, seed=0, grid=16, upsample=4, scan_size_nm=1000.0,
              whole map), v_max, n_quarter (bias points per quarter cycle),
              n_on, n_off, n_relax (time steps), radius_nm, profile.
     Model:   dx_reduced, eps_b, screening_length_nm, noise, a_domains.
-    Run:     backend ('numpy' or 'cupy'), batch_size (tips per batch).
+    Jitter:  jitter (dict with the standard deviation of a per-loop Gaussian
+             noise on eps_b, dx_reduced and screening_length_nm, in the units
+             of each, e.g. dict(eps_b=0.2, dx_reduced=0.01); see
+             `per_loop_parameters`), jitter_seed (default: seed). The values
+             used for each loop are stored as arrays of the same names.
+    Run:     backend ('numpy' or 'cupy'), batch_size (tips per batch),
+             workers (processes that simulate batches at the same time).
     """
     settings = {k: v for k, v in locals().items() if k not in ("path", "verbose", "batch_size",
-                                                               "backend")}
+                                                               "backend", "workers")}
     G, up = int(grid), int(upsample)
     N = G * up
     amp, pha, truth = make(n=N, seed=seed, blur_px=blur_px, noise=image_noise,
@@ -115,10 +196,35 @@ def generate_dataset(path, seed=0, grid=16, upsample=4, scan_size_nm=1000.0,
                n_off=n_off, n_relax=n_relax, dx_reduced=dx_reduced, a_domains=a_domains,
                material=pbtio3(eps_b=eps_b), noise=noise,
                screening_length_nm=screening_length_nm, seed=seed)
-    return _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose)
+    per_loop = _jitter_setup(jitter, jitter_seed, seed, (G, G),
+                             dict(eps_b=eps_b, dx_reduced=dx_reduced,
+                                  screening_length_nm=screening_length_nm), settings, data, sim)
+    return _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose,
+                           per_loop, workers)
 
 
-def _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose):
+def _run_chunk(domains, pts, bias, sim, per_loop, backend):
+    """Loops at the tip positions `pts` (B, 2): off-field and on-field
+    responses (B, n) and the loop parameters.
+
+    Without `per_loop` all tips run as one batch. With it (a dict of (B,)
+    arrays of model parameters) every tip gets a model of its own.
+    """
+    if per_loop is None:
+        res, _ = sspfm.sspfm_on_domains(domains, pts, bias=bias, backend=backend, **sim)
+        return res.pr_off, res.pr_on, res.loops
+    off, on, loops = [], [], []
+    for i in range(len(pts)):
+        kw = dict(sim, dx_reduced=float(per_loop["dx_reduced"][i]),
+                  screening_length_nm=float(per_loop["screening_length_nm"][i]),
+                  material=dataclasses.replace(sim["material"], eps_b=float(per_loop["eps_b"][i])))
+        res, _ = sspfm.sspfm_on_domains(domains, pts[i:i + 1], bias=bias, backend=backend, **kw)
+        off.append(res.pr_off[0]); on.append(res.pr_on[0]); loops.append(res.loops[0])
+    return np.array(off), np.array(on), loops
+
+
+def _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose,
+                    per_loop=None, workers=1):
     """Simulate the loops of a loop grid in batches, saving after each batch
     and continuing from an existing file with the same settings."""
     gy, gx = data["done"].shape
@@ -141,25 +247,40 @@ def _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backe
         np.savez_compressed(tmp, meta=json.dumps(meta), **data)
         os.replace(tmp, path)
 
+    if per_loop is not None:                          # the values stored in the file
+        per_loop = {k: data[k] for k in per_loop}
     todo = np.argwhere(~data["done"])                 # (row, col) = (y, x)
+    chunks = [todo[s:s + int(batch_size)] for s in range(0, len(todo), int(batch_size))]
     t0 = time.time()
-    for s in range(0, len(todo), int(batch_size)):
-        chunk = todo[s:s + int(batch_size)]
+
+    def args(chunk):
         iy, ix = chunk[:, 0], chunk[:, 1]
-        res, model = sspfm.sspfm_on_domains(domains, pts[iy, ix], bias=bias, backend=backend,
-                                            **sim)
-        data["loops_off"][iy, ix] = res.pr_off
-        data["loops_on"][iy, ix] = res.pr_on
+        own = None if per_loop is None else {k: v[iy, ix] for k, v in per_loop.items()}
+        return domains, pts[iy, ix], bias, sim, own, backend
+
+    def store(chunk, result):
+        iy, ix = chunk[:, 0], chunk[:, 1]
+        data["loops_off"][iy, ix], data["loops_on"][iy, ix], loops = result
         for k, key in (("vc_pos", "v_c_pos"), ("vc_neg", "v_c_neg"), ("imprint", "imprint"),
                        ("width", "width"), ("area", "area"), ("pr_max", "pr_max"),
                        ("pr_min", "pr_min"), ("switched", "switched")):
-            data[k][iy, ix] = [l[key] for l in res.loops]
+            data[k][iy, ix] = [l[key] for l in loops]
         data["done"][iy, ix] = True
         save()
         if verbose:
             print(f"  {int(data['done'].sum())}/{gy * gx} loops  ({time.time() - t0:.0f} s)",
                   flush=True)
-    if not len(todo):
+
+    n_proc = min(int(workers), len(chunks))
+    if n_proc > 1:
+        with ProcessPoolExecutor(n_proc) as pool:
+            jobs = {pool.submit(_run_chunk, *args(c)): c for c in chunks}
+            for job in as_completed(jobs):
+                store(jobs[job], job.result())
+    else:
+        for c in chunks:
+            store(c, _run_chunk(*args(c)))
+    if not len(todo) and not os.path.exists(path):    # a complete file is left as it is
         save()
     return path
 
@@ -170,7 +291,8 @@ def loops_from_images(path, amplitude, phase, scan_size_nm, up_phase_deg=180.0, 
                       n_quarter=4, n_on=60, n_off=60, n_relax=None, radius_nm=30.0,
                       profile="lorentz", bias=None, dx_reduced=0.5, eps_b=10.0,
                       screening_length_nm=0.0, noise=0.0, a_domains="dead", seed=0,
-                      backend="numpy", batch_size=64, verbose=True):
+                      backend="numpy", batch_size=64, verbose=True, jitter=None,
+                      jitter_seed=None, workers=1):
     """Simulate SS-PFM loops on a regular grid of tip positions over a PFM scan.
 
     The amplitude and phase images are converted into a domain map, and one
@@ -191,7 +313,11 @@ def loops_from_images(path, amplitude, phase, scan_size_nm, up_phase_deg=180.0, 
              n_relax (time steps; default 2 * n_on), radius_nm, profile.
     Film:    thickness_nm, nz, misfit_strain.
     Model:   dx_reduced, eps_b, screening_length_nm, noise, a_domains.
-    Run:     backend, batch_size (tips per batch). The file is rewritten after
+    Jitter:  jitter, jitter_seed (default: seed): a small per-loop noise on
+             eps_b, dx_reduced and screening_length_nm, as in
+             `generate_dataset`.
+    Run:     backend, batch_size (tips per batch), workers (processes that
+             simulate batches at the same time). The file is rewritten after
              every batch; repeating the call with the same images and
              settings continues an interrupted run.
     """
@@ -204,7 +330,7 @@ def loops_from_images(path, amplitude, phase, scan_size_nm, up_phase_deg=180.0, 
         raise ValueError("amplitude and phase must be 2-D arrays of the same shape")
     settings = {k: v for k, v in locals().items()
                 if k not in ("path", "verbose", "batch_size", "backend", "amplitude", "phase",
-                             "bias", "hashlib", "ndi")}
+                             "bias", "hashlib", "ndi", "workers")}
     settings["bias"] = None if bias is None else [float(b) for b in bias]
     settings["grid"] = list(grid) if isinstance(grid, (tuple, list)) else int(grid)
     settings["image_shape"] = list(amplitude.shape)
@@ -268,7 +394,11 @@ def loops_from_images(path, amplitude, phase, scan_size_nm, up_phase_deg=180.0, 
                n_off=n_off, n_relax=n_relax, dx_reduced=dx_reduced, a_domains=a_domains,
                material=pbtio3(eps_b=eps_b), noise=noise,
                screening_length_nm=screening_length_nm, seed=seed)
-    return _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose)
+    per_loop = _jitter_setup(jitter, jitter_seed, seed, (gy, gx),
+                             dict(eps_b=eps_b, dx_reduced=dx_reduced,
+                                  screening_length_nm=screening_length_nm), settings, data, sim)
+    return _simulate_loops(path, data, meta, domains, pts, bias, sim, batch_size, backend, verbose,
+                           per_loop, workers)
 
 
 def plot_dataset(npz_path, png_path=None):
@@ -294,10 +424,13 @@ def plot_dataset(npz_path, png_path=None):
 
     show(ax[0, 0], d["amplitude"], "PFM amplitude", "viridis", "input units")
     show(ax[0, 1], d["phase_deg"], "PFM phase", "twilight", "deg", vmin=0, vmax=360)
-    show(ax[0, 2], d["P3_map"], f"reconstructed P3 (dots: the {gx}×{gy} loop grid)", "RdBu_r",
-         "P3 / Ps", vmin=-1, vmax=1)
-    px = d["points_px"].reshape(-1, 2)
-    ax[0, 2].plot(px[:, 0], px[:, 1], ".", color="k", ms=2)
+    sparse = gx * gy <= 1024                          # a dense loop grid would hide the map
+    show(ax[0, 2], d["P3_map"], "reconstructed P3\n" + (f"(dots: the {gx}×{gy} loop grid)" if sparse
+                                                         else f"({gx}×{gy} loops)"),
+         "RdBu_r", "P3 / Ps", vmin=-1, vmax=1)
+    if sparse:
+        px = d["points_px"].reshape(-1, 2)
+        ax[0, 2].plot(px[:, 0], px[:, 1], ".", color="k", ms=2)
     vlim = float(np.abs(d["bias"]).max())
     show(ax[1, 0], d["vc_pos"], "coercive bias Vc+ (ascending branch)", "magma", "V",
          vmin=0, vmax=vlim)
@@ -307,7 +440,7 @@ def plot_dataset(npz_path, png_path=None):
          vmin=-vlim / 2, vmax=vlim / 2)
     show(ax[1, 3], d["width"], "loop width Vc+ − Vc−", "viridis", "V", vmin=0, vmax=2 * vlim)
     sw = d["switched"][d["done"]]
-    ax[1, 3].set_title(f"loop width Vc+ − Vc−  (white: no switching; "
+    ax[1, 3].set_title(f"loop width Vc+ − Vc−\n(white: no switching; "
                        f"{100 * sw.mean() if len(sw) else 0:.0f}% of loops switch)", fontsize=10)
     # loops: every loop in grey, a few in colour
     a = ax[0, 3]
@@ -316,7 +449,10 @@ def plot_dataset(npz_path, png_path=None):
     for l in lo[ok][::max(1, int(ok.sum()) // 200)]:
         a.plot(bias, l, "-", color="0.75", lw=0.5)
     rng = np.random.default_rng(0)
-    pick = rng.choice(np.where(ok)[0], size=min(4, int(ok.sum())), replace=False) if ok.any() else []
+    pool = np.where(ok & d["switched"].ravel())[0]    # loops that switch, if there are enough
+    if len(pool) < 4:
+        pool = np.where(ok)[0]
+    pick = rng.choice(pool, size=min(4, len(pool)), replace=False) if len(pool) else []
     for j, i in enumerate(pick):
         y, x = divmod(int(i), gx)
         a.plot(bias, lo[i], "-o", ms=3, color=f"C{j}", label=f"loop [y={y}, x={x}]")

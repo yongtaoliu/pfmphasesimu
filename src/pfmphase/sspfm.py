@@ -297,13 +297,18 @@ def crop_windows(maps, points_px, window):
     return out, centers
 
 
+def _result_only(*args, **kwargs):
+    """`sspfm_on_domains` without the model, which cannot be sent between processes."""
+    return sspfm_on_domains(*args, **kwargs)[0]
+
+
 def sspfm_on_domains(domains, points_px, thickness_nm, v_max=None, nz=12,
                      window=None, dx_nm=None, misfit_strain=0.0,
                      radius_nm=30.0, profile="lorentz", n_quarter=8, n_on=150,
                      n_off=150, n_relax=300, dx_reduced=0.5, elastic=True,
                      a_domains="dead", backend="numpy", batch_size=None,
                      material=None, progress=None, bias=None, noise=0.0,
-                     screening_length_nm=0.0, seed=0):
+                     screening_length_nm=0.0, seed=0, dt=None, workers=1):
     """SS-PFM loops at points of a converted PFM domain map.
 
     domains : dict from `load_domains` (or a path), maps in units of Ps.
@@ -319,7 +324,10 @@ def sspfm_on_domains(domains, points_px, thickness_nm, v_max=None, nz=12,
                  initial relaxation.
     batch_size : number of tips advanced together (default: all).
     bias : optional pulse sequence in volts replacing v_max / n_quarter.
-    noise, screening_length_nm, seed : passed to `FilmModel`.
+    noise, screening_length_nm, seed, dt : passed to `FilmModel`.
+    workers : number of processes the tips are divided over (default 1). The
+        loops do not depend on it, except with noise > 0, where every process
+        draws its own noise. `progress` is not called with several processes.
     Other parameters as in `FilmModel` and `simulate_sspfm`.
     Returns (SSPFMResult, FilmModel).
     """
@@ -345,23 +353,37 @@ def sspfm_on_domains(domains, points_px, thickness_nm, v_max=None, nz=12,
     model = FilmModel((nz, ny, nx), dx_nm=dx_nm, thickness_nm=thickness_nm,
                       material=material, misfit_strain=misfit_strain,
                       dx_reduced=dx_reduced, elastic=elastic, backend=backend,
-                      noise=noise, seed=seed, screening_length_nm=screening_length_nm)
+                      noise=noise, seed=seed, screening_length_nm=screening_length_nm, dt=dt)
     bs = batch_size or len(pts)
-    parts = []
-    for s in range(0, len(pts), bs):
-        sl = slice(s, s + bs)
-        mask = wins[3, sl] > 0.5
-        hold = a_domains != "free" and mask.any()
-        keep = 0.0 if (a_domains == "dead" and hold) else 1.0
-        w = [np.where(mask, keep * wins[c, sl], wins[c, sl]) for c in range(3)]
-        P0 = model.state_from_maps(*w)
-        if hold:
-            model.set_frozen(mask[:, None, :, :], P0)
-        else:
-            model.set_frozen(None)
-        parts.append(simulate_sspfm(model, P0, centers[sl], v_max, n_quarter, n_on,
-                                    n_off, n_relax, radius_nm, profile, progress,
-                                    bias=bias))
+    n_proc = min(int(workers), len(pts))
+    if n_proc > 1:                                     # the tips divided over processes
+        from concurrent.futures import ProcessPoolExecutor
+        kw = dict(thickness_nm=thickness_nm, v_max=v_max, nz=nz, window=window, dx_nm=dx_nm,
+                  misfit_strain=misfit_strain, radius_nm=radius_nm, profile=profile,
+                  n_quarter=n_quarter, n_on=n_on, n_off=n_off, n_relax=n_relax,
+                  dx_reduced=dx_reduced, elastic=elastic, a_domains=a_domains, backend=backend,
+                  batch_size=batch_size, material=material, bias=bias, noise=noise,
+                  screening_length_nm=screening_length_nm, dt=dt)
+        with ProcessPoolExecutor(n_proc) as pool:
+            jobs = [pool.submit(_result_only, domains, pts[i], seed=seed + j, **kw)
+                    for j, i in enumerate(np.array_split(np.arange(len(pts)), n_proc))]
+            parts = [job.result() for job in jobs]
+    else:
+        parts = []
+        for s in range(0, len(pts), bs):
+            sl = slice(s, s + bs)
+            mask = wins[3, sl] > 0.5
+            hold = a_domains != "free" and mask.any()
+            keep = 0.0 if (a_domains == "dead" and hold) else 1.0
+            w = [np.where(mask, keep * wins[c, sl], wins[c, sl]) for c in range(3)]
+            P0 = model.state_from_maps(*w)
+            if hold:
+                model.set_frozen(mask[:, None, :, :], P0)
+            else:
+                model.set_frozen(None)
+            parts.append(simulate_sspfm(model, P0, centers[sl], v_max, n_quarter, n_on,
+                                        n_off, n_relax, radius_nm, profile, progress,
+                                        bias=bias))
     model.set_frozen(None)
     res = parts[0]
     if len(parts) > 1:

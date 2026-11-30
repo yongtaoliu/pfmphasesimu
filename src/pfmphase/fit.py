@@ -249,8 +249,11 @@ class FitResult:
 
 
 def fit_parameters(objective, search_space=None, n_init=12, n_iter=40, seed=0,
-                   history_path=None, validation_idx=None, verbose=True):
+                   history_path=None, validation_idx=None, verbose=True, start=None):
     """Bayesian optimization of the parameters in `search_space`.
+
+    start : optional dict with a first guess of the parameters. It is
+        evaluated first and counts as one point of the initial design.
 
     history_path : JSON file updated after every evaluation. If it exists the
         run continues from it (the search space must be the same).
@@ -288,6 +291,12 @@ def fit_parameters(objective, search_space=None, n_init=12, n_iter=40, seed=0,
                   f"{history[-1]['seconds']:.0f} s", flush=True)
         return loss
 
+    if start is not None and not history:
+        for p in sp:
+            if not p.low <= start[p.name] <= p.high:
+                raise ValueError(f"start value of {p.name} is outside its range "
+                                 f"[{p.low:g}, {p.high:g}]")
+        func([p.to_unit(start[p.name]) for p in sp])
     X0 = [[p.to_unit(h["params"][p.name]) for p in sp] for h in history]
     y0 = [h["loss"] for h in history]
     minimize_bo(func, len(sp), n_init=n_init, n_iter=n_iter, seed=seed,

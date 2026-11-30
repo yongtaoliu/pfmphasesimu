@@ -205,10 +205,22 @@ def _dataset(argv):
     p.add_argument("--dx-reduced", type=float, default=0.5)
     p.add_argument("--eps-b", type=float, default=10.0)
     p.add_argument("--screening-length-nm", type=float, default=0.0)
+    p.add_argument("--jitter", action="append", default=[], metavar="NAME=STD",
+                   help="per-loop Gaussian noise on eps_b, dx_reduced or screening_length_nm: "
+                        "its standard deviation in the units of the parameter, e.g. "
+                        "--jitter dx_reduced=0.01 (repeatable)")
+    p.add_argument("--jitter-seed", type=int, default=None,
+                   help="seed of the per-loop noise (default: --seed)")
     p.add_argument("--backend", choices=["numpy", "cupy"], default="numpy")
     p.add_argument("--batch-size", type=int, default=64, help="tips simulated together")
+    p.add_argument("--workers", type=int, default=1,
+                   help="processes that simulate batches at the same time (default 1)")
     p.add_argument("--no-figure", action="store_true")
     a = p.parse_args(argv)
+    jitter = {}
+    for item in a.jitter:
+        k, v = item.split("=")
+        jitter[k] = float(v)
     ds.generate_dataset(
         a.out, seed=a.seed, grid=a.grid, upsample=a.upsample, scan_size_nm=a.scan_size_nm,
         domain_size=a.domain_size, a_width=a.a_width, thickness_nm=a.thickness_nm, nz=a.nz,
@@ -216,7 +228,8 @@ def _dataset(argv):
         n_on=a.n_on,
         n_off=a.n_off, n_relax=a.n_relax, radius_nm=a.tip_radius_nm, dx_reduced=a.dx_reduced,
         eps_b=a.eps_b, screening_length_nm=a.screening_length_nm, backend=a.backend,
-        batch_size=a.batch_size)
+        batch_size=a.batch_size, jitter=jitter or None, jitter_seed=a.jitter_seed,
+        workers=a.workers)
     print(f"wrote {a.out}")
     if not a.no_figure:
         print(f"wrote {ds.plot_dataset(a.out)}")

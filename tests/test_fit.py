@@ -84,3 +84,16 @@ def test_objective_is_zero_at_the_truth_and_fit_runs(tmp_path):
     fig = fit.plot_optimization(str(tmp_path / "process.png"), res, truth=true)
     assert len(fig.axes) >= 3 and (tmp_path / "process.png").exists()
     fit.save_fit(str(tmp_path / "fit.json"), res, obj)
+
+    # a first guess is evaluated first and counts as a point of the initial design
+    guess = dict(t_on=1.5, dx_reduced=0.6)
+    res2 = fit.fit_parameters(obj, fit.space(("t_on", "dx_reduced"), t_on=(0.5, 2.0)),
+                              n_init=3, n_iter=1, verbose=False, start=guess)
+    assert len(res2.history) == 4 and res2.n_init == 3
+    assert all(np.isclose(res2.history[0]["params"][k], v) for k, v in guess.items())
+    try:
+        fit.fit_parameters(obj, fit.space(("t_on",)), n_init=2, n_iter=0, verbose=False,
+                           start=dict(t_on=99.0))
+        assert False
+    except ValueError:
+        pass

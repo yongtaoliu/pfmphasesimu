@@ -47,3 +47,20 @@ def test_uniform_electrode_loop_switches_symmetrically():
     assert loop["v_c_pos"] > 0 > loop["v_c_neg"]           # positive bias switches down
     assert abs(loop["imprint"]) < 0.15 * loop["width"]
     assert loop["pr_max"] > 0.7 and loop["pr_min"] < -0.7
+
+
+def test_workers_give_the_same_loops():
+    P3 = np.ones((20, 20))
+    P3[:, :9] = -1.0
+    z = np.zeros_like(P3)
+    dom = dict(P1=z, P2=z, P3=P3, labels=(P3 > 0).astype(np.uint8), dx_nm=15.6)
+    pts = np.array([(3.0, 5.0), (9.0, 10.0), (15.5, 4.0), (10.0, 17.0), (6.0, 6.0)])
+    kw = dict(thickness_nm=30.0, v_max=26.0, nz=2, window=(8, 8), n_quarter=2, n_on=4, n_off=4,
+              n_relax=4)
+    one, _ = sp.sspfm_on_domains(dom, pts, **kw)
+    par, model = sp.sspfm_on_domains(dom, pts, workers=3, **kw)
+    assert par.pr_off.shape == (5, 10) and model.shape == (2, 8, 8)
+    assert np.allclose(par.pr_off, one.pr_off, atol=1e-12)
+    assert np.allclose(par.pr_on, one.pr_on, atol=1e-12)
+    assert np.allclose(par.centers_px, one.centers_px) and len(par.loops) == 5
+    assert par.info["points_px"] == pts.tolist()

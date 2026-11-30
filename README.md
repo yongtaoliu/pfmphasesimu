@@ -23,7 +23,7 @@ against the papers before publishing results.
 ```
 pip install -e .            # numpy, scipy, matplotlib
 pip install -e ".[test]"    # plus pytest
-pytest                      # 26 tests, about 30 seconds
+pytest                      # 28 tests, about 30 seconds
 ```
 
 ## Quick start
@@ -39,16 +39,16 @@ pfmphase fit synthetic_pfm_domains.npz measured_loops.npz --thickness-nm 30
 pfmphase dataset dataset_1.npz --seed 1                # PFM maps + a loop at every grid point
 ```
 
-Python: start with the notebooks in `examples/`. Both are saved with their
+Python: start with the notebooks in `examples/`. All are saved with their
 outputs, so they can be read without running them.
 
 | Notebook | Content |
 |---|---|
 | `pfmphase_tutorial.ipynb` | the whole package step by step: conversion, the film model, loops, model parameters, fitting with the optimization process, datasets, the bulk loop (about 6 minutes) |
 | `pfmphase_center_loop.ipynb` | a ready-to-use workflow: amplitude and phase images, or a P3 image, in; the loop at the centre of the image out; optionally a Bayesian-optimization fit to a measured loop there (about 4 minutes) |
-
 | `pfmphase_map_loops.ipynb` | amplitude and phase maps in; loops on a regular grid of tip positions over the scan out, with maps of coercive bias, imprint and width, and CSV tables (about 4 minutes) |
-| `pfmphase_datasets.ipynb` | how the three datasets in `examples/datasets/` were generated: the settings, the pipeline step by step, a check of recomputed loops against the stored ones, and how to read and extend them (about a minute with the files present) |
+| `pfmphase_datasets.ipynb` | how the datasets in `examples/datasets/` were generated: the settings, the pipeline step by step, a check of recomputed loops against the stored ones, how to read and extend them, and the 64 × 64-loop version of dataset B with a small per-loop noise on the model parameters (about a minute with the files present) |
+| `pfmphase_optimize_parameters.ipynb` | a test of the parameter search: loops taken at random from a dataset are the ground truth, loops are simulated from its images, and Bayesian optimization looks for the `eps_b`, `dx_reduced` and `screening_length_nm` that reproduce them, starting from wrong values (about 10 minutes on 12 or more CPU cores) |
 
 Scripts: `examples/synthetic_demo.py` (conversion and loops) and
 `examples/fit_demo.py` (fitting).
@@ -144,6 +144,8 @@ length unit is mapped onto `dx_nm / dx_reduced` nanometres.
   from the last closed cycle of the off-field loop.
 * `window=(wy, wx)` simulates a box cut out around each tip, so the cost does
   not depend on the image size. All tip positions run together as one batch.
+* `workers=8` divides the tip positions over 8 processes. The loops are the
+  same as with one process.
 * a-domains (`a_domains=`): `"dead"` (default) holds them at P = 0 as
   non-switching regions; `"frozen"` holds the converter's in-plane
   polarization; `"free"` lets them evolve.
@@ -210,6 +212,8 @@ How it works:
 * `fit.plot_optimization(path, result)` draws the optimization process: the
   loss of each evaluation in order, the sampled points over the final
   surrogate model, and the loss against each parameter.
+* `fit.fit_parameters(..., start=dict(...))` evaluates a first guess of the
+  parameters before the initial design.
 
 Things to keep in mind:
 
@@ -240,6 +244,7 @@ per side (N), and one loop is simulated at the centre of every
 | `bias`, `cycle_start` | (n,) | pulse biases in volts, 0 → +Vmax → −Vmax → +Vmax, and where the closed cycle starts |
 | `loops_off`, `loops_on` | (G, G, n) | piezoresponse proxy for the tip at loop-grid point [y, x] |
 | `vc_pos`, `vc_neg`, `imprint`, `width`, `area`, `switched`, ... | (G, G) | loop parameters of the closed cycle |
+| `eps_b`, `dx_reduced`, `screening_length_nm` | (G, G) | only with `jitter`: the model parameters used for each loop |
 | `meta` | | JSON string with every setting |
 
 * Options set the domain pattern (`--seed`, `--domain-size`, `--a-width`),
@@ -254,6 +259,42 @@ per side (N), and one loop is simulated at the centre of every
   about 30 minutes on one CPU core. It grows in proportion to the number of
   loops, the window volume and the number of time steps; this is the job the
   GPU backend is meant for.
+* `--workers 8` (or `workers=8`) simulates the batches in 8 processes at the
+  same time. The result does not depend on the number of processes.
+
+**Per-loop parameter noise.** By default every loop of a dataset is simulated
+with the same model parameters. `jitter` gives `eps_b`, `dx_reduced` and
+`screening_length_nm` a small random deviation at each loop, so that the
+dataset keeps one nominal value of each but no two loops have exactly the
+same parameters:
+
+```
+pfmphase dataset b64.npz --seed 2 --a-width 40 --grid 64 --upsample 1 --workers 18 \
+         --jitter eps_b=0.5 --jitter dx_reduced=0.01 --jitter screening_length_nm=0.002
+```
+
+```python
+dataset.generate_dataset("b64.npz", seed=2, a_width=40.0, grid=64, upsample=1, workers=18,
+                         jitter=dict(eps_b=0.5, dx_reduced=0.01, screening_length_nm=0.002))
+```
+
+* Each number is the standard deviation of a Gaussian noise, in the units of
+  the parameter. Deviations beyond three standard deviations are drawn again.
+* The screening length cannot be negative, so it is reflected at zero: around
+  a nominal value of 0 it is the absolute value of the noise.
+* The values used for each loop are stored in the file as arrays `eps_b`,
+  `dx_reduced` and `screening_length_nm` on the loop grid.
+* The noise is fixed by `jitter_seed` (default: `seed`), so a run can be
+  repeated or continued.
+* All loops share the time step of the nominal parameters, so a pulse has the
+  same length for every loop.
+* With jitter every loop needs a model of its own, so the loops are simulated
+  one at a time instead of as a batch. The cost per loop is about the same;
+  use `workers`.
+* `dx_reduced` has by far the largest effect on a loop, `eps_b` the smallest.
+
+`examples/datasets/dataset_B_with_a_domains_64x64.npz` was made with the
+settings above: the images of dataset B with a loop at every map pixel.
 
 **Your own images.** `dataset.loops_from_images(path, amplitude, phase,
 scan_size_nm=..., grid=8, ...)` does the same for a real scan: it converts
